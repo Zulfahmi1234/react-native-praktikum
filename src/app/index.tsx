@@ -1,20 +1,39 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
-  Image,
-  SafeAreaView,
+  RefreshControl,
+  ScrollView,
   Text,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { DeleteConfirmModal } from '@/components/catalog/DeleteConfirmModal';
+import { ProductCard } from '@/components/catalog/ProductCard';
+import { ProductDetailModal } from '@/components/catalog/ProductDetailModal';
+import { ProductFormModal } from '@/components/catalog/ProductFormModal';
 import api from '@/services/api';
-import styles from '@/styles/appStyles';
+import styles, {
+  CATEGORIES,
+  formatPrice,
+  PALETTE,
+} from '@/styles/appStyles';
 import { NewProduct, Product } from '@/types/product';
 import { getApiErrorMessage } from '@/utils/errorHelper';
 
 const DEFAULT_IMAGE = 'https://fakestoreapi.com/img/81fPKd-2AYL._AC_SL1500_.jpg';
+
+type SortOption = 'default' | 'price-asc' | 'price-desc' | 'rating-desc';
+
+const SORT_OPTIONS: { key: SortOption; label: string }[] = [
+  { key: 'default', label: 'Default' },
+  { key: 'price-asc', label: 'Termurah' },
+  { key: 'price-desc', label: 'Termahal' },
+  { key: 'rating-desc', label: 'Rating' },
+];
 
 interface FlashMessage {
   text: string;
@@ -22,37 +41,82 @@ interface FlashMessage {
 }
 
 export default function App() {
+  const { width: windowWidth } = useWindowDimensions();
+
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
+
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<SortOption>('default');
 
   const [flash, setFlash] = useState<FlashMessage | null>(null);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const [formVisible, setFormVisible] = useState<boolean>(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
   const [title, setTitle] = useState<string>('');
   const [price, setPrice] = useState<string>('');
+  const [category, setCategory] = useState<string>(CATEGORIES[0]);
+  const [image, setImage] = useState<string>('');
   const [description, setDescription] = useState<string>('');
-  const [editingId, setEditingId] = useState<number | null>(null);
+
+  const [detailProduct, setDetailProduct] = useState<Product | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
+  const [deleting, setDeleting] = useState<boolean>(false);
+
+  // Responsive grid metrics so cards align cleanly across mobile, tablet, and desktop web
+  const horizontalPadding = windowWidth >= 768 ? 28 : 16;
+  const containerWidth = Math.min(windowWidth, 1140);
+  const numColumns = windowWidth >= 1024 ? 3 : windowWidth >= 640 ? 2 : 1;
+  const gridGap = 16;
+  const innerWidth = Math.max(containerWidth - horizontalPadding * 2, 260);
+  const cardWidth =
+    numColumns === 1
+      ? innerWidth
+      : Math.floor((innerWidth - gridGap * (numColumns - 1)) / numColumns);
 
   const showFlash = (text: string, type: 'success' | 'error' = 'success'): void => {
     if (flashTimer.current) clearTimeout(flashTimer.current);
     setFlash({ text, type });
     flashTimer.current = setTimeout(() => {
       setFlash(null);
-    }, 3000);
+    }, 3200);
   };
 
   const resetForm = (): void => {
+    setEditingId(null);
     setTitle('');
     setPrice('');
+    setCategory(CATEGORIES[0]);
+    setImage('');
     setDescription('');
-    setEditingId(null);
   };
 
-  const fetchProducts = async (signal?: AbortSignal): Promise<void> => {
-    setLoading(true);
+  const closeFormModal = (): void => {
+    setFormVisible(false);
+    resetForm();
+  };
+
+  const openCreateModal = (): void => {
+    resetForm();
+    setFormVisible(true);
+  };
+
+  const fetchProducts = async (
+    signal?: AbortSignal,
+    isRefresh = false
+  ): Promise<void> => {
+    if (isRefresh) {
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setError(null);
+
     try {
       const res = await api.get<Product[]>('/products', {
         params: { limit: 8 },
@@ -67,6 +131,7 @@ export default function App() {
       }
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
@@ -80,6 +145,48 @@ export default function App() {
     };
   }, []);
 
+  const availableCategories = useMemo(() => {
+    const unique = new Set<string>(products.map((p) => p.category));
+    return ['all', ...Array.from(unique)];
+  }, [products]);
+
+  const stats = useMemo(() => {
+    const count = products.length;
+    const categoryCount = new Set(products.map((p) => p.category)).size;
+    const avgPrice =
+      count > 0
+        ? products.reduce((sum, p) => sum + p.price, 0) / count
+        : 0;
+    return { count, categoryCount, avgPrice };
+  }, [products]);
+
+  const filteredProducts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = products.filter((item) => {
+      const matchesCat =
+        selectedCategory === 'all' || item.category === selectedCategory;
+      const matchesQuery =
+        !q ||
+        item.title.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q);
+      return matchesCat && matchesQuery;
+    });
+
+    if (sortBy === 'price-asc') {
+      return [...list].sort((a, b) => a.price - b.price);
+    }
+    if (sortBy === 'price-desc') {
+      return [...list].sort((a, b) => b.price - a.price);
+    }
+    if (sortBy === 'rating-desc') {
+      return [...list].sort(
+        (a, b) => (b.rating?.rate ?? 0) - (a.rating?.rate ?? 0)
+      );
+    }
+    return list;
+  }, [products, searchQuery, selectedCategory, sortBy]);
+
   const handleSave = async (): Promise<void> => {
     const priceNum = Number(price);
     if (!title.trim() || !description.trim() || isNaN(priceNum) || priceNum <= 0) {
@@ -89,6 +196,7 @@ export default function App() {
 
     const currentProduct =
       editingId !== null ? products.find((p) => p.id === editingId) : undefined;
+    const resolvedImage = image.trim() || currentProduct?.image || DEFAULT_IMAGE;
 
     setSubmitting(true);
     try {
@@ -97,8 +205,8 @@ export default function App() {
           title: title.trim(),
           price: priceNum,
           description: description.trim(),
-          category: currentProduct.category,
-          image: currentProduct.image,
+          category,
+          image: resolvedImage,
         };
 
         await api.put(`/products/${editingId}`, payload);
@@ -108,15 +216,16 @@ export default function App() {
             item.id === editingId ? { ...item, ...payload } : item
           )
         );
-        resetForm();
-        showFlash(`Perubahan pada produk #${editingId} berhasil disimpan.`);
+        const savedId = editingId;
+        closeFormModal();
+        showFlash(`Perubahan pada produk #${savedId} berhasil disimpan.`);
       } else {
         const payload: NewProduct = {
           title: title.trim(),
           price: priceNum,
           description: description.trim(),
-          category: 'electronics',
-          image: DEFAULT_IMAGE,
+          category,
+          image: resolvedImage,
         };
 
         const res = await api.post<{ id: number }>('/products', payload);
@@ -125,7 +234,7 @@ export default function App() {
         const safeId = isDuplicateId ? Date.now() : res.data.id;
 
         setProducts((prev) => [{ ...payload, id: safeId }, ...prev]);
-        resetForm();
+        closeFormModal();
         showFlash('Produk baru berhasil ditambahkan ke katalog.');
       }
     } catch (err) {
@@ -140,139 +249,249 @@ export default function App() {
     setEditingId(item.id);
     setTitle(item.title);
     setPrice(String(item.price));
+    setCategory(item.category);
+    setImage(item.image);
     setDescription(item.description);
+    setFormVisible(true);
   };
 
-  const handleDelete = async (id: number): Promise<void> => {
+  const confirmDelete = async (): Promise<void> => {
+    if (!deleteTarget) return;
+    const targetId = deleteTarget.id;
+
+    setDeleting(true);
     try {
-      await api.delete(`/products/${id}`);
-      setProducts((prev) => prev.filter((item) => item.id !== id));
-      if (editingId === id) resetForm();
-      showFlash(`Produk #${id} berhasil dihapus dari katalog.`);
+      await api.delete(`/products/${targetId}`);
+      setProducts((prev) => prev.filter((item) => item.id !== targetId));
+      if (editingId === targetId) closeFormModal();
+      setDeleteTarget(null);
+      showFlash(`Produk #${targetId} berhasil dihapus dari katalog.`);
     } catch (err) {
       const msg = getApiErrorMessage(err);
       if (msg) showFlash(msg, 'error');
+    } finally {
+      setDeleting(false);
     }
   };
 
-  return (
-    <SafeAreaView style={styles.safeArea}>
-      <View style={styles.container}>
-        <View style={styles.header}>
-          <Text style={styles.heading}>Katalog Produk</Text>
-          <Text style={styles.subheading}>
-            {products.length} produk ditampilkan
-          </Text>
+  const hasActiveFilters =
+    searchQuery.trim().length > 0 ||
+    selectedCategory !== 'all' ||
+    sortBy !== 'default';
+
+  const resetFilters = (): void => {
+    setSearchQuery('');
+    setSelectedCategory('all');
+    setSortBy('default');
+  };
+
+  const renderListHeader = () => (
+    <View style={styles.listHeaderSection}>
+      <View style={styles.statsRow}>
+        <View style={styles.statCard}>
+          <Text style={styles.statLabel}>Total Produk</Text>
+          <Text style={styles.statValue}>{stats.count} Item</Text>
+        </View>
+        <View style={styles.statCard}>
+          <Text style={styles.statLabel}>Kategori</Text>
+          <Text style={styles.statValue}>{stats.categoryCount}</Text>
+        </View>
+        <View style={styles.statCard}>
+          <Text style={styles.statLabel}>Rata-rata</Text>
+          <Text style={styles.statValue}>{formatPrice(stats.avgPrice)}</Text>
+        </View>
+      </View>
+
+      <View style={styles.toolbarRow}>
+        <View style={styles.searchBox}>
+          <Text style={styles.searchIcon}>⌕</Text>
+          <TextInput
+            style={styles.searchInput}
+            placeholder="Cari nama, deskripsi, atau kategori..."
+            placeholderTextColor={PALETTE.placeholder}
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+          />
+          {searchQuery.length > 0 && (
+            <TouchableOpacity
+              style={styles.clearSearchBtn}
+              onPress={() => setSearchQuery('')}
+            >
+              <Text style={styles.clearSearchText}>✕</Text>
+            </TouchableOpacity>
+          )}
         </View>
 
-        {flash && (
-          <View
-            style={[
-              styles.flashBar,
-              flash.type === 'error' ? styles.flashError : styles.flashSuccess,
-            ]}
-          >
-            <View
-              style={[
-                styles.flashDot,
-                { backgroundColor: flash.type === 'error' ? '#EF4444' : '#10B981' },
-              ]}
-            />
-            <Text
-              style={[
-                styles.flashText,
-                { color: flash.type === 'error' ? '#991B1B' : '#065F46' },
-              ]}
+        <View style={styles.sortRow}>
+          {SORT_OPTIONS.map((option) => {
+            const active = sortBy === option.key;
+            return (
+              <TouchableOpacity
+                key={option.key}
+                style={[styles.sortChip, active && styles.sortChipActive]}
+                onPress={() => setSortBy(option.key)}
+              >
+                <Text
+                  style={[
+                    styles.sortChipText,
+                    active && styles.sortChipTextActive,
+                  ]}
+                >
+                  {option.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      </View>
+
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.filterScroll}
+      >
+        {availableCategories.map((cat) => {
+          const active = selectedCategory === cat;
+          return (
+            <TouchableOpacity
+              key={cat}
+              style={[styles.filterChip, active && styles.filterChipActive]}
+              onPress={() => setSelectedCategory(cat)}
             >
-              {flash.text}
-            </Text>
-            <TouchableOpacity onPress={() => setFlash(null)}>
               <Text
                 style={[
-                  styles.flashClose,
-                  { color: flash.type === 'error' ? '#DC2626' : '#059669' },
+                  styles.filterChipText,
+                  active && styles.filterChipTextActive,
                 ]}
               >
-                X
+                {cat === 'all' ? 'Semua Produk' : cat}
               </Text>
             </TouchableOpacity>
+          );
+        })}
+      </ScrollView>
+
+      <View style={styles.resultBar}>
+        <Text style={styles.resultCountText}>
+          Menampilkan {filteredProducts.length} dari {products.length} produk
+        </Text>
+        {hasActiveFilters && (
+          <TouchableOpacity onPress={resetFilters}>
+            <Text style={styles.btnEditText}>Reset Filter</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+    </View>
+  );
+
+  return (
+    <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
+      <View style={styles.topNav}>
+        <View
+          style={[styles.topNavInner, { paddingHorizontal: horizontalPadding }]}
+        >
+          <View style={styles.brandGroup}>
+            <View style={styles.brandMark}>
+              <Text style={styles.brandMarkText}>KP</Text>
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.brandTitle} numberOfLines={1}>
+                Katalog Produk
+              </Text>
+              <Text style={styles.brandSubtitle} numberOfLines={1}>
+                Manajemen etalase & inventaris toko
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.navActions}>
+            <TouchableOpacity
+              style={styles.btnIconSecondary}
+              onPress={() => fetchProducts(undefined, true)}
+              disabled={loading || refreshing}
+            >
+              <Text style={styles.btnIconSecondaryText}>
+                {refreshing ? '...' : 'Muat Ulang'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.btnAddPrimary}
+              onPress={openCreateModal}
+            >
+              <Text style={styles.btnAddPrimaryText}>+ Tambah</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+
+      <View
+        style={[styles.pageWrapper, { paddingHorizontal: horizontalPadding }]}
+      >
+        {flash && (
+          <View style={styles.flashWrap}>
+            <View
+              style={[
+                styles.flashBar,
+                flash.type === 'error' ? styles.flashError : styles.flashSuccess,
+              ]}
+            >
+              <View
+                style={[
+                  styles.flashDot,
+                  {
+                    backgroundColor:
+                      flash.type === 'error' ? PALETTE.danger : PALETTE.success,
+                  },
+                ]}
+              />
+              <Text
+                style={[
+                  styles.flashText,
+                  {
+                    color:
+                      flash.type === 'error'
+                        ? PALETTE.dangerText
+                        : PALETTE.successText,
+                  },
+                ]}
+              >
+                {flash.text}
+              </Text>
+              <TouchableOpacity
+                style={styles.flashCloseBtn}
+                onPress={() => setFlash(null)}
+              >
+                <Text
+                  style={[
+                    styles.flashClose,
+                    {
+                      color:
+                        flash.type === 'error'
+                          ? PALETTE.danger
+                          : PALETTE.success,
+                    },
+                  ]}
+                >
+                  ✕
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
         )}
 
-        <View style={styles.form}>
-          <View style={styles.formTitleRow}>
-            <Text style={styles.formTitle}>
-              {editingId !== null ? `Edit Produk #${editingId}` : 'Tambah Produk Baru'}
-            </Text>
-            {editingId !== null && (
-              <View style={styles.modeBadge}>
-                <Text style={styles.modeBadgeText}>Mode Edit</Text>
-              </View>
-            )}
-          </View>
-
-          <View style={styles.inputRow}>
-            <TextInput
-              style={[styles.input, styles.inputName]}
-              placeholder="Nama produk..."
-              placeholderTextColor="#94A3B8"
-              value={title}
-              onChangeText={setTitle}
-            />
-            <TextInput
-              style={[styles.input, styles.inputPrice]}
-              placeholder="Harga ($)"
-              placeholderTextColor="#94A3B8"
-              value={price}
-              onChangeText={setPrice}
-              keyboardType="decimal-pad"
-            />
-          </View>
-
-          <TextInput
-            style={styles.input}
-            placeholder="Deskripsi singkat produk..."
-            placeholderTextColor="#94A3B8"
-            value={description}
-            onChangeText={setDescription}
-          />
-
-          <View style={styles.formBtnRow}>
-            <TouchableOpacity
-              style={[
-                styles.btnPrimary,
-                editingId !== null && styles.btnPrimaryEdit,
-                submitting && styles.btnDisabled,
-              ]}
-              onPress={handleSave}
-              disabled={submitting}
-            >
-              <Text style={styles.btnText}>
-                {submitting
-                  ? 'Menyimpan...'
-                  : editingId !== null
-                  ? 'Simpan Perubahan'
-                  : 'Tambah Produk'}
-              </Text>
-            </TouchableOpacity>
-
-            {editingId !== null && (
-              <TouchableOpacity style={styles.btnCancel} onPress={resetForm}>
-                <Text style={styles.btnCancelText}>Batal</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        </View>
-
         {loading && (
           <View style={styles.loaderBox}>
-            <ActivityIndicator size="large" color="#0F172A" />
+            <ActivityIndicator size="large" color={PALETTE.primary} />
             <Text style={styles.loaderText}>Memuat katalog produk...</Text>
           </View>
         )}
 
         {!loading && error && (
           <View style={styles.errorBox}>
+            <View style={styles.errorBadge}>
+              <Text style={styles.errorBadgeText}>Gagal Memuat Data</Text>
+            </View>
             <Text style={styles.errorText}>{error}</Text>
             <TouchableOpacity
               style={styles.btnRetry}
@@ -285,71 +504,91 @@ export default function App() {
 
         {!loading && !error && (
           <FlatList
-            data={products}
+            key={`catalog-grid-${numColumns}`}
+            data={filteredProducts}
+            numColumns={numColumns}
             keyExtractor={(item) => String(item.id)}
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.listContent}
+            columnWrapperStyle={numColumns > 1 ? styles.columnRow : undefined}
+            ListHeaderComponent={renderListHeader()}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={() => fetchProducts(undefined, true)}
+                tintColor={PALETTE.primary}
+              />
+            }
             ListEmptyComponent={
               <View style={styles.emptyBox}>
-                <Text style={styles.emptyTitle}>Belum ada produk</Text>
-                <Text style={styles.emptySub}>
-                  Data katalog masih kosong.
+                <Text style={styles.emptyTitle}>
+                  {hasActiveFilters
+                    ? 'Produk tidak ditemukan'
+                    : 'Belum ada produk'}
                 </Text>
+                <Text style={styles.emptySub}>
+                  {hasActiveFilters
+                    ? 'Coba ubah kata kunci pencarian atau filter kategori yang dipilih.'
+                    : 'Tambahkan produk pertama Anda ke katalog sekarang.'}
+                </Text>
+                <TouchableOpacity
+                  style={styles.btnEmptyAction}
+                  onPress={hasActiveFilters ? resetFilters : openCreateModal}
+                >
+                  <Text style={styles.btnText}>
+                    {hasActiveFilters ? 'Reset Filter' : '+ Tambah Produk'}
+                  </Text>
+                </TouchableOpacity>
               </View>
             }
             renderItem={({ item }) => (
-              <View
-                style={[
-                  styles.card,
-                  editingId === item.id && styles.cardActiveEdit,
-                ]}
-              >
-                <View style={styles.thumbBox}>
-                  <Image
-                    source={{ uri: item.image }}
-                    style={styles.thumb}
-                    resizeMode="contain"
-                  />
-                </View>
-
-                <View style={styles.info}>
-                  <View>
-                    <View style={styles.cardTopRow}>
-                      <Text style={styles.categoryBadge}>{item.category}</Text>
-                      <Text style={styles.cardPrice}>
-                        ${item.price.toFixed(2)}
-                      </Text>
-                    </View>
-                    <Text style={styles.cardTitle} numberOfLines={1}>
-                      {item.title}
-                    </Text>
-                    <Text style={styles.cardBody} numberOfLines={2}>
-                      {item.description}
-                    </Text>
-                  </View>
-
-                  <View style={styles.actions}>
-                    <TouchableOpacity
-                      style={styles.btnEdit}
-                      onPress={() => startEdit(item)}
-                    >
-                      <Text style={styles.editText}>Edit</Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={styles.btnDelete}
-                      onPress={() => handleDelete(item.id)}
-                    >
-                      <Text style={styles.delText}>Hapus</Text>
-                    </TouchableOpacity>
-                  </View>
-                </View>
+              <View style={numColumns === 1 ? styles.singleColumnWrap : undefined}>
+                <ProductCard
+                  item={item}
+                  width={cardWidth}
+                  isEditing={editingId === item.id}
+                  onPress={setDetailProduct}
+                  onEdit={startEdit}
+                  onDelete={setDeleteTarget}
+                />
               </View>
             )}
           />
         )}
       </View>
-    </SafeAreaView>
 
-);
+      <ProductFormModal
+        visible={formVisible}
+        editingId={editingId}
+        title={title}
+        price={price}
+        category={category}
+        image={image}
+        description={description}
+        defaultImage={DEFAULT_IMAGE}
+        submitting={submitting}
+        onChangeTitle={setTitle}
+        onChangePrice={setPrice}
+        onChangeCategory={setCategory}
+        onChangeImage={setImage}
+        onChangeDescription={setDescription}
+        onSave={handleSave}
+        onClose={closeFormModal}
+      />
+
+      <ProductDetailModal
+        product={detailProduct}
+        onClose={() => setDetailProduct(null)}
+        onEdit={startEdit}
+        onDelete={setDeleteTarget}
+      />
+
+      <DeleteConfirmModal
+        product={deleteTarget}
+        deleting={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={confirmDelete}
+      />
+    </SafeAreaView>
+  );
 }
